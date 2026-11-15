@@ -4,7 +4,7 @@ import logging
 import colorama
 from colorama import Fore, Style
 from . import client  # Importing client from a module named "client"
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, parse_qsl, urlencode
 import os
 
 yellow_color_code = "\033[93m"
@@ -71,14 +71,18 @@ def clean_urls(urls, extensions, placeholder):
         cleaned_url = clean_url(url)
         if not has_extension(cleaned_url, extensions):
             parsed_url = urlparse(cleaned_url)
-            query_params = parse_qs(parsed_url.query)
-            cleaned_params = {key: placeholder for key in query_params}
+            # parse_qs() drops every key whose value is empty (e.g. "?token=&id=1"
+            # becomes {'id': ['1']}, silently losing 'token'); parse_qsl() with
+            # keep_blank_values=True keeps it, which matters for a tool whose
+            # entire job is reporting which parameter names exist
+            query_params = parse_qsl(parsed_url.query, keep_blank_values=True)
+            cleaned_params = {key: placeholder for key, _ in query_params}
             cleaned_query = urlencode(cleaned_params, doseq=True)
             cleaned_url = parsed_url._replace(query=cleaned_query).geturl()
             cleaned_urls.add(cleaned_url)
-    return list(cleaned_urls)
+    return sorted(cleaned_urls)
 
-def fetch_and_clean_urls(domain, extensions, stream_output,proxy, placeholder):
+def fetch_and_clean_urls(domain, extensions, stream_output, proxy, placeholder, timeout=30):
     """
     Fetch and clean URLs related to a specific domain from the Wayback Machine.
 
@@ -92,7 +96,13 @@ def fetch_and_clean_urls(domain, extensions, stream_output,proxy, placeholder):
     """
     logging.info(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Fetching URLs for {Fore.CYAN + domain + Style.RESET_ALL}")
     wayback_uri = f"https://web.archive.org/cdx/search/cdx?url={domain}/*&output=txt&collapse=urlkey&fl=original&page=/"
-    response = client.fetch_url_content(wayback_uri,proxy)
+    response = client.fetch_url_content(wayback_uri, proxy, timeout)
+    if response is None:
+        # used to be sys.exit() here: one domain that the archive refused to
+        # answer (rate limited, unreachable, timed out) killed the whole run,
+        # including every other domain still queued behind it in -l's list
+        logging.error(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Skipping {Fore.CYAN + domain + Style.RESET_ALL}: no response from the archive")
+        return
     urls = response.text.split()
     
     logging.info(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Found {Fore.GREEN + str(len(urls)) + Style.RESET_ALL} URLs for {Fore.CYAN + domain + Style.RESET_ALL}")
@@ -121,7 +131,7 @@ def main():
     """
     Main function to handle command-line arguments and start URL mining process.
     """
-    log_text = """
+    log_text = r"""
            
                                       _    __       
    ___  ___ ________ ___ _  ___ ___  (_)__/ /__ ____
@@ -139,6 +149,7 @@ def main():
     parser.add_argument("-s", "--stream", action="store_true", help="Stream URLs on the terminal.")
     parser.add_argument("--proxy", help="Set the proxy address for web requests.",default=None)
     parser.add_argument("-p", "--placeholder", help="placeholder for parameter values", default="FUZZ")
+    parser.add_argument("-T", "--timeout", type=int, default=30, help="Per-request timeout in seconds. (default: 30)")
     args = parser.parse_args()
 
     if not args.domain and not args.list:
@@ -158,11 +169,11 @@ def main():
     extensions = HARDCODED_EXTENSIONS
 
     if args.domain:
-        fetch_and_clean_urls(domain, extensions, args.stream, args.proxy, args.placeholder)
+        fetch_and_clean_urls(domain, extensions, args.stream, args.proxy, args.placeholder, args.timeout)
 
     if args.list:
         for domain in domains:
-            fetch_and_clean_urls(domain, extensions, args.stream,args.proxy, args.placeholder)
+            fetch_and_clean_urls(domain, extensions, args.stream, args.proxy, args.placeholder, args.timeout)
 
 if __name__ == "__main__":
     main()

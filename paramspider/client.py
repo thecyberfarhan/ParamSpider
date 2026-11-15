@@ -35,10 +35,12 @@ def load_user_agents():
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.81 Safari/537.36"
   ]
 
-def fetch_url_content(url,proxy):
+def fetch_url_content(url, proxy, timeout=30):
     """
     Fetches the content of a URL using a random user agent.
     Retries up to MAX_RETRIES times if the request fails.
+    Returns None (instead of exiting the process) if every retry fails, so a
+    caller handling several domains can skip this one and keep going.
     """
     user_agents = load_user_agents()
     if proxy is not None:
@@ -53,15 +55,17 @@ def fetch_url_content(url,proxy):
         }
 
         try:
-            response = requests.get(url, proxies=proxy,headers=headers)
+            # archive.org's CDX endpoint is slow and occasionally hangs outright;
+            # with no timeout a single bad request blocked the whole run forever
+            response = requests.get(url, proxies=proxy, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response
         except (requests.exceptions.RequestException, ValueError):
             logging.warning(f"Error fetching URL {url}. Retrying in 5 seconds...")
             time.sleep(5)
         except KeyboardInterrupt:
-            logging.warning("Keyboard Interrupt re ceived. Exiting gracefully...")
+            logging.warning("Keyboard Interrupt received. Exiting gracefully...")
             sys.exit()
 
     logging.error(f"Failed to fetch URL {url} after {MAX_RETRIES} retries.")
-    sys.exit()
+    return None
