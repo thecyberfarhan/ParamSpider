@@ -1,11 +1,11 @@
 import argparse
 import os
+import sys
 import logging
 import colorama
 from colorama import Fore, Style
 from . import client  # Importing client from a module named "client"
-from urllib.parse import urlparse, parse_qsl, urlencode
-import os
+from urllib.parse import urlparse, parse_qsl, quote
 
 yellow_color_code = "\033[93m"
 reset_color_code = "\033[0m"
@@ -13,7 +13,7 @@ reset_color_code = "\033[0m"
 colorama.init(autoreset=True)  # Initialize colorama for colored terminal output
 
 log_format = '%(message)s'
-logging.basicConfig(format=log_format, level=logging.INFO)
+logging.basicConfig(format=log_format, level=logging.INFO, stream=sys.stderr)
 logging.getLogger('').handlers[0].setFormatter(logging.Formatter(log_format))
 
 HARDCODED_EXTENSIONS = [
@@ -55,6 +55,23 @@ def clean_url(url):
 
     return parsed_url.geturl()
 
+def normalize_domain(value):
+    """'https://Example.com/path/', 'example.com.', '*.example.com' -> 'example.com'."""
+    value = value.strip().lower()
+    if "://" in value:
+        value = urlparse(value).netloc or value.split("://", 1)[1]
+    value = value.split("/", 1)[0].split("?", 1)[0].rstrip(".")
+    return value[2:] if value.startswith("*.") else value
+
+
+def build_query(params, placeholder):
+    """Parameter names sorted (so ?a&b and ?b&a are one result), names percent-encoded except
+    the [] that array parameters use, and the placeholder inserted exactly as given, so templates
+    like {{x}} or FUZZ reach ffuf and nuclei intact."""
+    names = sorted({key for key, _ in params})
+    return "&".join(f"{quote(name, safe='[]')}={placeholder}" for name in names)
+
+
 def clean_urls(urls, extensions, placeholder):
     """
     Clean a list of URLs by removing unnecessary parameters and query strings.
@@ -76,13 +93,12 @@ def clean_urls(urls, extensions, placeholder):
             # keep_blank_values=True keeps it, which matters for a tool whose
             # entire job is reporting which parameter names exist
             query_params = parse_qsl(parsed_url.query, keep_blank_values=True)
-            cleaned_params = {key: placeholder for key, _ in query_params}
-            cleaned_query = urlencode(cleaned_params, doseq=True)
-            cleaned_url = parsed_url._replace(query=cleaned_query).geturl()
+            cleaned_query = build_query(query_params, placeholder)
+            cleaned_url = parsed_url._replace(query=cleaned_query, fragment="").geturl()
             cleaned_urls.add(cleaned_url)
     return sorted(cleaned_urls)
 
-def fetch_and_clean_urls(domain, extensions, stream_output, proxy, placeholder, timeout=30):
+def fetch_and_clean_urls(domain, extensions, stream_output, proxy, placeholder, timeout=30, subs=False, results_dir="results"):
     """
     Fetch and clean URLs related to a specific domain from the Wayback Machine.
 
@@ -95,7 +111,8 @@ def fetch_and_clean_urls(domain, extensions, stream_output, proxy, placeholder, 
         None
     """
     logging.info(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Fetching URLs for {Fore.CYAN + domain + Style.RESET_ALL}")
-    wayback_uri = f"https://web.archive.org/cdx/search/cdx?url={domain}/*&output=txt&collapse=urlkey&fl=original&page=/"
+    scope = f"*.{domain}" if subs else domain
+    wayback_uri = f"https://web.archive.org/cdx/search/cdx?url={scope}/*&output=txt&collapse=urlkey&fl=original&page=/"
     response = client.fetch_url_content(wayback_uri, proxy, timeout)
     if response is None:
         # used to be sys.exit() here: one domain that the archive refused to
@@ -112,9 +129,7 @@ def fetch_and_clean_urls(domain, extensions, stream_output, proxy, placeholder, 
     logging.info(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Found {Fore.GREEN + str(len(cleaned_urls)) + Style.RESET_ALL} URLs after cleaning")
     logging.info(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Extracting URLs with parameters")
     
-    results_dir = "results"
-    if not os.path.exists(results_dir):
-        os.makedirs(results_dir)
+    os.makedirs(results_dir, exist_ok=True)
 
     result_file = os.path.join(results_dir, f"{domain}.txt")
 
@@ -123,7 +138,7 @@ def fetch_and_clean_urls(domain, extensions, stream_output, proxy, placeholder, 
             if "?" in url:
                 f.write(url + "\n")
                 if stream_output:
-                    print(url)
+                    print(url, flush=True)
     
     logging.info(f"{Fore.YELLOW}[INFO]{Style.RESET_ALL} Saved cleaned URLs to {Fore.CYAN + result_file + Style.RESET_ALL}")
 
@@ -142,7 +157,6 @@ def main():
                               with <3 by @0xasm0d3us           
     """
     colored_log_text = f"{yellow_color_code}{log_text}{reset_color_code}"
-    print(colored_log_text)
     parser = argparse.ArgumentParser(description="Mining URLs from dark corners of Web Archives ")
     parser.add_argument("-d", "--domain", help="Domain name to fetch related URLs for.")
     parser.add_argument("-l", "--list", help="File containing a list of domain names.")
@@ -150,7 +164,17 @@ def main():
     parser.add_argument("--proxy", help="Set the proxy address for web requests.",default=None)
     parser.add_argument("-p", "--placeholder", help="placeholder for parameter values", default="FUZZ")
     parser.add_argument("-T", "--timeout", type=int, default=30, help="Per-request timeout in seconds. (default: 30)")
+    parser.add_argument("--subs", action="store_true", help="Include subdomains (*.domain).")
+    parser.add_argument("-o", "--output-dir", default="results", help="Directory for the per-domain result files. (default: results)")
+    parser.add_argument("-e", "--exclude-ext", help="Comma-separated extensions to skip, replacing the built-in list (use 'none' to keep everything).")
+    parser.add_argument("-q", "--quiet", action="store_true", help="No banner and no progress messages: only the URLs (with -s) and errors.")
     args = parser.parse_args()
+
+    # the banner and progress messages go to stderr so `paramspider -d x -s | httpx` gets only URLs
+    if args.quiet:
+        logging.getLogger('').setLevel(logging.WARNING)
+    else:
+        print(colored_log_text, file=sys.stderr)
 
     if not args.domain and not args.list:
         parser.error("Please provide either the -d option or the -l option.")
@@ -160,20 +184,20 @@ def main():
 
     if args.list:
         with open(args.list, "r") as f:
-            domains = [line.strip().lower().replace('https://', '').replace('http://', '') for line in f.readlines()]
-            domains = [domain for domain in domains if domain]  # Remove empty lines
-            domains = list(set(domains))  # Remove duplicates
+            domains = [normalize_domain(line) for line in f if line.strip() and not line.strip().startswith("#")]
+            domains = sorted(set(d for d in domains if d))  # remove empty lines and duplicates, stable order
     else:
-        domain = args.domain
+        # -d used to be taken as typed: 'https://example.com/' produced results/https://example.com/.txt and crashed
+        domains = [normalize_domain(args.domain)]
 
-    extensions = HARDCODED_EXTENSIONS
+    if args.exclude_ext:
+        extensions = [] if args.exclude_ext.strip().lower() == "none" else ["." + e.strip().lower().lstrip(".") for e in args.exclude_ext.split(",") if e.strip()]
+    else:
+        extensions = HARDCODED_EXTENSIONS
 
-    if args.domain:
-        fetch_and_clean_urls(domain, extensions, args.stream, args.proxy, args.placeholder, args.timeout)
-
-    if args.list:
-        for domain in domains:
-            fetch_and_clean_urls(domain, extensions, args.stream, args.proxy, args.placeholder, args.timeout)
+    for domain in domains:
+        fetch_and_clean_urls(domain, extensions, args.stream, args.proxy, args.placeholder, args.timeout,
+                             subs=args.subs, results_dir=args.output_dir)
 
 if __name__ == "__main__":
     main()

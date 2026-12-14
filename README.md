@@ -131,6 +131,13 @@ paramspider -d example.com -T 60
 | `--proxy URL` | Route requests through a proxy | none |
 | `-p`, `--placeholder VALUE` | Replaces every parameter's value in the output | `FUZZ` |
 | `-T`, `--timeout SECONDS` | Per-request timeout | `30` |
+| `--subs` | Include subdomains (`*.domain`) | off |
+| `-o`, `--output-dir DIR` | Where the per-domain result files go | `results` |
+| `-e`, `--exclude-ext LIST` | Extensions to skip, e.g. `png,jpg,css`, replacing the built-in list; `none` keeps everything | built-in list |
+| `-q`, `--quiet` | No banner, no progress: only URLs (with `-s`) and errors | off |
+
+The banner and progress messages go to stderr, so `paramspider -d example.com -s -q | httpx` pipes
+only URLs.
 
 ## Example output
 
@@ -178,7 +185,12 @@ values collapse into one fuzzable template.
 | Request timeout | None; a slow or unresponsive archive.org request hangs forever | `-T/--timeout`, default 30s |
 | `-l domains.txt` when one domain's request fails after all retries | `sys.exit()` kills the whole run, including every domain still queued | That domain is skipped and logged; the rest of the list still runs |
 | Output file order | Arbitrary (`set()` iteration order); differs between identical runs | Sorted, same input always produces the same file |
-| Automated tests | None | 9 tests, run in CI |
+| `paramspider -d example.com -s \| httpx` | The ASCII banner goes to stdout, into the pipe | Only URLs on stdout |
+| `-p '{{x}}'` or names like `user[id]` | URL-encoded: `%7B%7Bx%7D%7D`, `user%5Bid%5D` | Written exactly as given |
+| `?q=1&page=2` and `?page=3&q=4` | Two results | One result |
+| `-d https://example.com/` | Crashes (`FileNotFoundError: results/https://example.com/.txt`) | Normalised to `example.com` |
+| Subdomains, output folder, extension list, quiet mode | Not available | `--subs`, `-o`, `-e`, `-q` |
+| Automated tests | None | 19 tests, run in CI |
 
 ## What changed
 
@@ -186,7 +198,7 @@ values collapse into one fuzzable template.
 
 `clean_urls()` ran every URL's query string through `urllib.parse.parse_qs()`, which excludes any
 key whose value is empty by default. `?token=&id=1` became `{'id': ['1']}`, and `token` never
-appeared anywhere in the output — no error, no warning, just a parameter discovery tool that
+appeared anywhere in the output. No error, no warning, just a parameter discovery tool that
 fails at discovering a parameter. Reproduced by feeding `clean_urls()` a URL with an empty-value
 parameter and checking it was missing from the result. Replaced `parse_qs()` with
 `parse_qsl(..., keep_blank_values=True)`.
@@ -214,6 +226,27 @@ and skips that domain instead of crashing.
 order is arbitrary and can differ between two runs over the exact same input, which makes the
 output hard to diff or deduplicate against a previous scan. It now returns `sorted(cleaned_urls)`.
 
+### Fixed: output that broke the tools it feeds
+
+ParamSpider's output is meant to be piped into httpx, ffuf, nuclei or a fuzzer, and four things got
+in the way, all reproduced with a fixed archive answer:
+
+- The ASCII banner was printed to stdout, so `-s | httpx` received banner art before the URLs. It
+  now goes to stderr, and `-q` hides it.
+- The placeholder was URL-encoded: `-p '{{x}}'` came out as `%7B%7Bx%7D%7D`, which breaks
+  templating in ffuf and nuclei. Array names like `user[id]` were encoded the same way. Both are
+  now written as given.
+- `?q=1&page=2` and `?page=3&q=4` are the same endpoint with the same parameters but were listed
+  twice. Parameter names are now sorted before de-duplication, and fragments are dropped.
+- `-d https://example.com/` was used as typed, so the result file path became
+  `results/https://example.com/.txt` and the run crashed. `-d` and `-l` now share one normaliser
+  that strips the scheme, path, trailing dot and a leading `*.`.
+
+### Added: `--subs`, `-o`, `-e`, `-q`
+
+Subdomains (`*.domain`) in one query, a choice of output folder, a replaceable extension filter,
+and a quiet mode for pipelines.
+
 ### Housekeeping
 
 The ASCII-art banner was a plain triple-quoted string containing `\/`, an invalid escape sequence
@@ -227,16 +260,17 @@ pip install -r requirements.txt pytest
 pytest -q
 ```
 
-9 tests. A local HTTP server backs the timeout/retry tests (one endpoint that never responds, one
-that always 500s); the URL-cleaning tests run with no network access. GitHub Actions runs them on
+19 tests. A local HTTP server backs the timeout/retry tests (one endpoint that never responds, one
+that always 500s); the URL-cleaning tests run with no network access. Ten scenario tests feed a
+fixed archive answer and check what a pipeline would receive: only URLs on stdout, placeholders and
+array names unencoded, one result per parameter set, normalised domains, `--subs`, `-o`, `-e` and
+`-q`. GitHub Actions runs them on
 Python 3.10, 3.12 and 3.13.
 
 ## Limitations
 
 - Entirely passive: a parameter that was never crawled by the Wayback Machine won't be found.
   Pair it with active tools (Arjun, in this list) for parameters the archive never saw.
-- Domain names from `-l`'s file aren't validated or normalised beyond lower-casing and stripping
-  a leading scheme; a line with a path or query string on it is passed to the CDX API as-is.
 - Retries use a fixed 5-second backoff with no rate-limit (`429`) awareness; a heavily
   rate-limited run just retries at the same pace.
 
